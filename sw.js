@@ -1,4 +1,4 @@
-const CACHE_NAME = 'calcfx-v4-2026-12-31';
+const CACHE_NAME = 'calcfx-v5-2026-12-31';
 const ASSETS = ['./', './index.html'];
 
 self.addEventListener('install', (event) => {

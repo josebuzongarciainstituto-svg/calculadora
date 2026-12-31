@@ -1321,13 +1321,33 @@
     forceEntry = null;
     try { localStorage.setItem('calcfx', JSON.stringify(cfg)); } catch (e) {}
     renderStackViewer();
-    var cfgMirrorFlipArm = document.getElementById('cfgMirrorFlipArm');
+    syncEngineUI();
+  }
+
+  // Sincronizar valores iniciales del panel
+  cfgEngine.value = cfg.engine;
+  cfgMode.value = cfg.mode;
+  cfgFormat.value = cfg.format;
+  cfgCustom.value = cfg.custom;
+  cfgOneShot.checked = cfg.oneShot;
+  cfgDot.checked = cfg.dot;
+  cfgStack.value = cfg.stack;
+  cfgStebbinsStart.value = cfg.stebbinsStart;
+  cfgCustomStack.value = (cfg.customStack || TAMARIZ).join(', ');
+  cfgEspAlias.checked = cfg.espAlias;
+  cfgDecMode.value = cfg.decMode;
+  cfgAcaanOneShot.checked = cfg.acaanOneShot;
+  cfgGestureEnabled.checked = cfg.gestureEnabled;
+  cfgTolerance.value = cfg.tolerance;
+
+  var cfgMirrorFlipArm = document.getElementById('cfgMirrorFlipArm');
   var cfgMirrorFlipReveal = document.getElementById('cfgMirrorFlipReveal');
   var cfgMirrorOneShot = document.getElementById('cfgMirrorOneShot');
   var mirrorStatus = document.getElementById('mirrorStatus');
   if (cfgMirrorFlipArm) cfgMirrorFlipArm.checked = cfg.mirrorFlipArm;
   if (cfgMirrorFlipReveal) cfgMirrorFlipReveal.checked = cfg.mirrorFlipReveal;
   if (cfgMirrorOneShot) cfgMirrorOneShot.checked = cfg.mirrorOneShot;
+
   function saveMirrorCfg() {
     cfg.mirrorFlipArm = cfgMirrorFlipArm.checked;
     cfg.mirrorFlipReveal = cfgMirrorFlipReveal.checked;
@@ -1338,6 +1358,7 @@
   if (cfgMirrorFlipArm) cfgMirrorFlipArm.addEventListener('change', saveMirrorCfg);
   if (cfgMirrorFlipReveal) cfgMirrorFlipReveal.addEventListener('change', saveMirrorCfg);
   if (cfgMirrorOneShot) cfgMirrorOneShot.addEventListener('change', saveMirrorCfg);
+
   var mirrorArmBtn = document.getElementById('mirrorArmBtn');
   var mirrorLockBtn = document.getElementById('mirrorLockBtn');
   if (mirrorArmBtn) mirrorArmBtn.addEventListener('click', function () {
@@ -1346,10 +1367,160 @@
   });
   if (mirrorLockBtn) mirrorLockBtn.addEventListener('click', function () {
     lockMirrorBuffer();
-    mirrorStatus.textContent = 'Búfer bloqueado: ' + (mirrorBuffer || '(vacío)');
+    mirrorStatus.textContent = 'Búfer bloqueado: ' + (mirrorSavedNumber || mirrorBuffer || '(vacío)');
   });
 
+  // Listeners del panel de configuración
+  [cfgEngine, cfgMode, cfgFormat, cfgOneShot, cfgDot, cfgStack, cfgEspAlias, cfgDecMode, cfgAcaanOneShot, cfgGestureEnabled, cfgTolerance].forEach(function (el) {
+    if (el) el.addEventListener('change', saveCfg);
+  });
+  cfgCustom.addEventListener('input', saveCfg);
+  cfgStebbinsStart.addEventListener('input', saveCfg);
+
+  document.getElementById('saveCustomStackBtn').addEventListener('click', function () {
+    cfg.customStack = parseCustomStack(cfgCustomStack.value);
+    cfgCustomStack.value = cfg.customStack.join(', ');
+    cfg.stack = 'custom';
+    cfgStack.value = 'custom';
+    try { localStorage.setItem('calcfx', JSON.stringify(cfg)); } catch (e) {}
+    renderStackViewer();
+    updateState();
+    vibrate([25]);
+  });
+
+  document.getElementById('recGestureBtn').addEventListener('click', function () {
+    testingGesture = false;
+    gestureTakes = [null, null, null];
+    updateTakesUI();
+    startTakeRecording(0);
+  });
+  [0, 1, 2].forEach(function (idx) {
+    var tb = document.getElementById('take' + idx);
+    if (tb) tb.addEventListener('click', function () { testingGesture = false; startTakeRecording(idx); });
+  });
+  document.getElementById('testGestureBtn').addEventListener('click', function () {
+    testingGesture = !testingGesture;
+    gestureStatus.textContent = testingGesture ? 'Probando gesto... haz el movimiento.' : 'Prueba detenida.';
+  });
+  document.getElementById('resetGestureBtn').addEventListener('click', function () {
+    testingGesture = false;
+    gestureTakes = [null, null, null];
+    cfg.gestureTemplate = null;
+    if (gestureMeter) gestureMeter.style.width = '0%';
+    try { localStorage.setItem('calcfx', JSON.stringify(cfg)); } catch (e) {}
+    updateTakesUI();
+  });
+
+  document.getElementById('closeBtn').addEventListener('click', function () {
+    settingsEl.classList.remove('open');
+    saveCfg();
+  });
+  settingsEl.addEventListener('click', function (e) {
+    if (e.target === settingsEl) {
+      settingsEl.classList.remove('open');
+      saveCfg();
+    }
+  });
+
+  // Pulsaciones de teclas y pulsaciones largas (1, 2, 3, AC, %)
+  var longTimers = {};
+  var longFired = {};
+
+  function clearLong(keyId) {
+    clearTimeout(longTimers[keyId]);
+    delete longTimers[keyId];
+  }
+
+  var keys = document.querySelectorAll('.key');
+  keys.forEach(function (btn) {
+    var d = btn.getAttribute('data-d');
+    var op = btn.getAttribute('data-op');
+    var act = btn.getAttribute('data-act');
+    var id = btn.id || ('k_' + (d || op || act));
+
+    function onDown(e) {
+      if (e.cancelable) e.preventDefault();
+      longFired[id] = false;
+      clearLong(id);
+
+      if (d && trickKeys[d]) {
+        longTimers[id] = setTimeout(function () {
+          longFired[id] = true;
+          trickKeys[d].toggle();
+        }, trickKeys[d].ms);
+      } else if (btn === kAC) {
+        longTimers[id] = setTimeout(function () {
+          longFired[id] = true;
+          stopListening(true);
+          renderStackViewer();
+          updateTakesUI();
+          syncEngineUI();
+          settingsEl.classList.add('open');
+          vibrate([30, 30]);
+        }, 800);
+      } else if (act === 'pct') {
+        longTimers[id] = setTimeout(function () {
+          longFired[id] = true;
+          startPeek();
+        }, 600);
+      }
+    }
+
+    function onUp(e) {
+      if (e.cancelable) e.preventDefault();
+      var wasLong = !!longFired[id];
+      clearLong(id);
+      if (act === 'pct') endPeek();
+      if (wasLong) return;
+
+      if (d !== null) inputDigit(d);
+      else if (op) pressOp(op);
+      else if (btn === kAC) clearKey();
+      else if (btn === kEq) equals();
+      else if (act === 'dot') inputDot();
+      else if (act === 'neg') negate();
+      else if (act === 'pct') percent();
+    }
+
+    btn.addEventListener('pointerdown', onDown);
+    btn.addEventListener('pointerup', onUp);
+    btn.addEventListener('pointercancel', function () { clearLong(id); endPeek(); });
+  });
+
+  // Toque superior en display / exprBar para abrir el micro en ACAAN
+  function onDisplayTouch(e) {
+    if (cfg.engine === 'acaan' && acaanArmed && !acaanListening) {
+      var rect = display.getBoundingClientRect();
+      var y = e.clientY || (e.touches && e.touches[0] && e.touches[0].clientY) || 0;
+      if (y <= rect.top + rect.height * 0.55) {
+        openAcaanMic(true);
+      }
+    }
+  }
+  display.addEventListener('pointerdown', onDisplayTouch);
+  exprBar.addEventListener('pointerdown', onDisplayTouch);
+
+  // Teclado físico (opcional para pruebas en PC)
+  window.addEventListener('keydown', function (e) {
+    if (settingsEl.classList.contains('open')) {
+      if (e.key === 'Escape') { settingsEl.classList.remove('open'); saveCfg(); }
+      return;
+    }
+    if (/^[0-9]$/.test(e.key)) inputDigit(e.key);
+    else if (e.key === '+' ) pressOp('add');
+    else if (e.key === '-') pressOp('sub');
+    else if (e.key === '*') pressOp('mul');
+    else if (e.key === '/') pressOp('div');
+    else if (e.key === 'Enter' || e.key === '=') { e.preventDefault(); equals(); }
+    else if (e.key === ',' || e.key === '.') inputDot();
+    else if (e.key === 'Backspace') backspace();
+    else if (e.key === 'Escape') clearKey();
+  });
+
+  renderStackViewer();
+  updateTakesUI();
   syncEngineUI();
+  render();
 })();
 </script>
 </body>
