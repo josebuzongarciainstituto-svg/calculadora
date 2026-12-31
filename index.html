@@ -78,16 +78,11 @@
     font-variant-numeric:tabular-nums;
   }
   #dispText { margin-left:auto; white-space:nowrap; }
-  #armedDot {
-    position:absolute; top:4px; right:4px; width:5px; height:5px;
-    border-radius:50%; background:#3a3a3a; display:none;
+  #fxDot {
+    position:absolute; top:5px; right:5px; width:5px; height:5px;
+    border-radius:50%; background:#232325; display:none; pointer-events:none;
   }
-  body.armed #armedDot { display:block; }
-  #micDot {
-    position:absolute; top:4px; right:16px; width:6px; height:6px;
-    border-radius:50%; background:#30d158; display:none;
-  }
-  body.mic-listening #micDot { display:block; }
+  body.fx-active #fxDot { display:block; }
   @keyframes micBlink {
     0%, 100% { opacity:1; transform:scale(1); }
     50% { opacity:.15; transform:scale(1.45); }
@@ -161,7 +156,7 @@
 <body>
 <div id="app">
   <div id="exprBar"></div>
-  <div id="display"><div id="micDot"></div><div id="armedDot"></div><span id="dispText">0</span></div>
+  <div id="display"><div id="fxDot"></div><span id="dispText">0</span></div>
   <div id="keys">
     <button class="key fn" id="kAC">AC</button>
     <button class="key fn" data-act="neg">⁺∕₋</button>
@@ -420,6 +415,9 @@
   var mirrorArmed = false;
   var mirrorState = 'IDLE'; // IDLE | LISTENING_NUM | LOCKED | REVEAL
   var mirrorBuffer = '';
+  var mirrorSavedNumber = '';
+  var mirrorListening = false;
+  var mirrorRestartTimer = null;
   var mirrorFlipArmTimer = null;
   var mirrorLockCooldownUntil = 0;
   var mirrorWasFaceDown = false;
@@ -687,7 +685,7 @@
   function equals() {
     if (S.error) { resetAll(); render(); return; }
 
-    if (cfg.engine === 'mirror' && mirrorArmed && mirrorBuffer) {
+    if (cfg.engine === 'mirror' && mirrorArmed && (mirrorSavedNumber || mirrorBuffer)) {
       revealMirrorBuffer();
       return;
     }
@@ -823,10 +821,11 @@
   }
 
   function revealMirrorBuffer() {
-    if (!mirrorBuffer) return;
+    var numToShow = mirrorSavedNumber || mirrorBuffer;
+    if (!numToShow) return;
     stopListening(true);
     mirrorState = 'REVEAL';
-    S.raw = mirrorBuffer;
+    S.raw = numToShow;
     S.sum = 0; S.addSign = 1; S.mulVal = null; S.mulOp = null;
     S.pendingOp = null; S.entering = false; S.justEval = true; S.repeat = null;
     exprParts = [];
@@ -837,6 +836,7 @@
       mirrorState = 'IDLE';
     }
     mirrorBuffer = '';
+    mirrorSavedNumber = '';
     updateState();
     render();
   }
@@ -936,16 +936,22 @@
     var pos = idx + 1;
     acaanBufferPos = pos;
     acaanBufferDelta = generateDelta(pos);
-    stopListening(false);
-    document.body.classList.add('mic-blink');
-    setTimeout(function () { document.body.classList.remove('mic-blink'); }, 480);
+    stopListening(true);
+    vibrate([30, 30, 30]);
   }
 
   function stopListening(silent) {
     acaanListening = false;
+    mirrorListening = false;
+    clearTimeout(mirrorRestartTimer);
     document.body.classList.remove('mic-listening');
-    if (recognition && !silent) {
-      try { recognition.stop(); } catch (e) {}
+    if (recognition) {
+      var r = recognition;
+      recognition = null;
+      r.onresult = null;
+      r.onerror = null;
+      r.onend = null;
+      try { if (silent) r.abort(); else r.stop(); } catch (e) {}
     }
   }
 
@@ -992,49 +998,59 @@
   }
 
   function lockMirrorBuffer() {
-    if (mirrorState !== 'LISTENING_NUM') return;
+    if (!mirrorBuffer) return;
+    mirrorSavedNumber = mirrorBuffer;
     mirrorLockCooldownUntil = Date.now() + 2500;
     mirrorState = 'LOCKED';
-    stopListening(false);
-    document.body.classList.add('mic-blink');
+    stopListening(true);
     vibrate([40, 40, 40]);
-    setTimeout(function () { document.body.classList.remove('mic-blink'); }, 520);
     updateState();
   }
 
   function openMirrorMic() {
     if (cfg.engine !== 'mirror' || !mirrorArmed) return;
     if (Date.now() < mirrorLockCooldownUntil) return;
-    if (mirrorState === 'LOCKED' && mirrorBuffer) return;
+    if (mirrorState === 'LOCKED' && mirrorSavedNumber) return;
     mirrorState = 'LISTENING_NUM';
+    mirrorBuffer = '';
     var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    acaanListening = true;
-    document.body.classList.add('mic-listening');
+    mirrorListening = true;
     if (!SR) return;
     try {
-      if (recognition) { try { recognition.abort(); } catch (e) {} }
+      stopListening(true);
+      mirrorListening = true;
+      mirrorState = 'LISTENING_NUM';
       recognition = new SR();
       recognition.lang = 'es-ES';
       recognition.interimResults = true;
       recognition.maxAlternatives = 3;
       recognition.onresult = function (ev) {
-        if (mirrorState !== 'LISTENING_NUM') return;
+        if (!mirrorListening || mirrorState !== 'LISTENING_NUM') return;
+        var chunk = '';
         for (var i = ev.resultIndex; i < ev.results.length; i++) {
           var txt = ev.results[i][0] ? ev.results[i][0].transcript : '';
-          var digits = extractDigitsFromTranscript(txt);
-          if (digits) {
-            mirrorBuffer = (mirrorBuffer + digits).slice(0, 15);
-          }
-          if (hasCloseKeyword(txt) && mirrorBuffer.length >= 1) {
+          var d = extractDigitsFromTranscript(txt);
+          if (d) chunk += d;
+          if (hasCloseKeyword(txt) && (mirrorBuffer + chunk).length >= 1) {
+            mirrorBuffer = (mirrorBuffer + chunk).slice(0, 15);
             lockMirrorBuffer();
             return;
           }
         }
+        if (chunk) {
+          mirrorBuffer = (mirrorBuffer + chunk).slice(0, 15);
+          updateState();
+        }
       };
       recognition.onerror = function () {};
       recognition.onend = function () {
-        if (acaanListening && mirrorState === 'LISTENING_NUM') {
-          try { recognition.start(); } catch (e) {}
+        if (mirrorListening && mirrorState === 'LISTENING_NUM' && cfg.engine === 'mirror' && mirrorArmed) {
+          clearTimeout(mirrorRestartTimer);
+          mirrorRestartTimer = setTimeout(function () {
+            if (mirrorListening && mirrorState === 'LISTENING_NUM' && recognition) {
+              try { recognition.start(); } catch (e) {}
+            }
+          }, 220);
         }
       };
       recognition.start();
@@ -1197,32 +1213,7 @@
       return;
     }
 
-    if (cfg.engine === 'acaan' && cfg.gestureEnabled && !settingsEl.classList.contains('open')) {
-      var nowM = Date.now();
-      var canTrigger = !acaanListening && (nowM - lastGestureTriggerAt > 1400);
-      if (canTrigger && mag >= 1.35) {
-        if (nowM - gestureLastPeakAt > 900) {
-          gestureImpulseCount = 0;
-          gestureImpulsePeak = 0;
-        }
-        gestureImpulseCount++;
-        gestureImpulsePeak = Math.max(gestureImpulsePeak, mag);
-        gestureLastPeakAt = nowM;
-        var simOk = true;
-        if (cfg.gestureTemplate && liveWindow.length >= 10) {
-          var s = similarity(normSeries(liveWindow), cfg.gestureTemplate);
-          simOk = s >= Math.max(0.24, toleranceThreshold() - 0.14);
-        }
-        if (simOk && gestureImpulseCount >= 2) {
-          gestureImpulseCount = 0;
-          gestureImpulsePeak = 0;
-          liveWindow = [];
-          lastGestureTriggerAt = nowM;
-          lastGestureCloseAt = nowM;
-          openAcaanMic(true);
-        }
-      }
-    }
+    /* Truco 2: el micro solo se abre por toque explícito, nunca automáticamente */
   }
 
   if (window.DeviceMotionEvent) {
@@ -1245,7 +1236,7 @@
     } else if (!faceDownNow && isFaceDown) {
       isFaceDown = false;
       clearTimeout(mirrorFlipArmTimer);
-      if (cfg.engine === 'mirror' && mirrorArmed && cfg.mirrorFlipReveal && mirrorWasFaceDown && mirrorBuffer) {
+      if (cfg.engine === 'mirror' && mirrorArmed && cfg.mirrorFlipReveal && mirrorWasFaceDown && (mirrorSavedNumber || mirrorBuffer)) {
         mirrorWasFaceDown = false;
         revealMirrorBuffer();
       }
@@ -1287,15 +1278,16 @@
     if (cfg.engine === 'mirror') {
       cfgState.textContent = mirrorArmed ? ('ARMADO · ' + mirrorState) : 'desarmado';
       cfgState.className = mirrorArmed ? 'on' : 'off';
-      document.body.classList.toggle('armed', false);
-      cfgPreview.textContent = mirrorBuffer ? ('Búfer numérico: ' + mirrorBuffer + ' (di «okay» o gira/pulsa =)') : 'Esperando dictado de dígitos al poner boca abajo.';
+      document.body.classList.toggle('fx-active', mirrorArmed && cfg.dot);
+      var mNum = mirrorSavedNumber || mirrorBuffer;
+      cfgPreview.textContent = mNum ? ('Número listo: ' + mNum + ' (di «okay» o gira/pulsa =)') : 'Esperando dictado de dígitos al poner boca abajo.';
       return;
     }
 
     if (cfg.engine === 'acaan') {
       cfgState.textContent = acaanArmed ? 'ARMADO · ACAAN' : 'desarmado';
       cfgState.className = acaanArmed ? 'on' : 'off';
-      document.body.classList.toggle('armed', false);
+      document.body.classList.toggle('fx-active', acaanArmed && cfg.dot);
       cfgPreview.textContent = acaanBufferPos !== null
         ? 'Buffer ACAAN: pos ' + acaanBufferPos + ' → ' + formatRaw(acaanBufferDelta || '')
         : 'Mnemónica activa: ' + cfg.stack.toUpperCase();
@@ -1303,7 +1295,7 @@
     }
     cfgState.textContent = armed ? 'ARMADO · truco 1' : 'desarmado';
     cfgState.className = armed ? 'on' : 'off';
-    document.body.classList.toggle('armed', armed && cfg.dot);
+    document.body.classList.toggle('fx-active', armed && cfg.dot);
     if (cfg.mode === 'off') cfgPreview.textContent = '';
     else if (forceEntry) cfgPreview.textContent = 'Compensación en pantalla: ' + formatRaw((forceEntry.neg ? '-' : '') + forceEntry.absStr);
     else if (frozenTarget !== null) cfgPreview.textContent = 'Objetivo congelado (peek): ' + formatRaw(frozenTarget);
@@ -1330,213 +1322,6 @@
     try { localStorage.setItem('calcfx', JSON.stringify(cfg)); } catch (e) {}
     renderStackViewer();
     var cfgMirrorFlipArm = document.getElementById('cfgMirrorFlipArm');
-  var cfgMirrorFlipReveal = document.getElementById('cfgMirrorFlipReveal');
-  var cfgMirrorOneShot = document.getElementById('cfgMirrorOneShot');
-  var mirrorStatus = document.getElementById('mirrorStatus');
-  if (cfgMirrorFlipArm) cfgMirrorFlipArm.checked = cfg.mirrorFlipArm;
-  if (cfgMirrorFlipReveal) cfgMirrorFlipReveal.checked = cfg.mirrorFlipReveal;
-  if (cfgMirrorOneShot) cfgMirrorOneShot.checked = cfg.mirrorOneShot;
-  function saveMirrorCfg() {
-    cfg.mirrorFlipArm = cfgMirrorFlipArm.checked;
-    cfg.mirrorFlipReveal = cfgMirrorFlipReveal.checked;
-    cfg.mirrorOneShot = cfgMirrorOneShot.checked;
-    try { localStorage.setItem('calcfx', JSON.stringify(cfg)); } catch (e) {}
-    updateState();
-  }
-  if (cfgMirrorFlipArm) cfgMirrorFlipArm.addEventListener('change', saveMirrorCfg);
-  if (cfgMirrorFlipReveal) cfgMirrorFlipReveal.addEventListener('change', saveMirrorCfg);
-  if (cfgMirrorOneShot) cfgMirrorOneShot.addEventListener('change', saveMirrorCfg);
-  var mirrorArmBtn = document.getElementById('mirrorArmBtn');
-  var mirrorLockBtn = document.getElementById('mirrorLockBtn');
-  if (mirrorArmBtn) mirrorArmBtn.addEventListener('click', function () {
-    cfg.engine = 'mirror'; mirrorArmed = true; syncEngineUI(); openMirrorMic();
-    mirrorStatus.textContent = 'Escuchando dígitos... di «okay» para cerrar.';
-  });
-  if (mirrorLockBtn) mirrorLockBtn.addEventListener('click', function () {
-    lockMirrorBuffer();
-    mirrorStatus.textContent = 'Búfer bloqueado: ' + (mirrorBuffer || '(vacío)');
-  });
-
-  syncEngineUI();
-  }
-
-  function openSettings() {
-    cfgEngine.value = cfg.engine;
-    cfgMode.value = cfg.mode;
-    cfgFormat.value = cfg.format;
-    cfgCustom.value = cfg.custom;
-    cfgOneShot.checked = cfg.oneShot;
-    cfgDot.checked = cfg.dot;
-    cfgStack.value = cfg.stack;
-    cfgStebbinsStart.value = cfg.stebbinsStart;
-    cfgCustomStack.value = cfg.customStack.join(', ');
-    cfgEspAlias.checked = cfg.espAlias;
-    cfgDecMode.value = cfg.decMode;
-    cfgAcaanOneShot.checked = cfg.acaanOneShot;
-    cfgGestureEnabled.checked = cfg.gestureEnabled;
-    cfgTolerance.value = cfg.tolerance;
-    renderStackViewer();
-    updateTakesUI();
-    var cfgMirrorFlipArm = document.getElementById('cfgMirrorFlipArm');
-  var cfgMirrorFlipReveal = document.getElementById('cfgMirrorFlipReveal');
-  var cfgMirrorOneShot = document.getElementById('cfgMirrorOneShot');
-  var mirrorStatus = document.getElementById('mirrorStatus');
-  if (cfgMirrorFlipArm) cfgMirrorFlipArm.checked = cfg.mirrorFlipArm;
-  if (cfgMirrorFlipReveal) cfgMirrorFlipReveal.checked = cfg.mirrorFlipReveal;
-  if (cfgMirrorOneShot) cfgMirrorOneShot.checked = cfg.mirrorOneShot;
-  function saveMirrorCfg() {
-    cfg.mirrorFlipArm = cfgMirrorFlipArm.checked;
-    cfg.mirrorFlipReveal = cfgMirrorFlipReveal.checked;
-    cfg.mirrorOneShot = cfgMirrorOneShot.checked;
-    try { localStorage.setItem('calcfx', JSON.stringify(cfg)); } catch (e) {}
-    updateState();
-  }
-  if (cfgMirrorFlipArm) cfgMirrorFlipArm.addEventListener('change', saveMirrorCfg);
-  if (cfgMirrorFlipReveal) cfgMirrorFlipReveal.addEventListener('change', saveMirrorCfg);
-  if (cfgMirrorOneShot) cfgMirrorOneShot.addEventListener('change', saveMirrorCfg);
-  var mirrorArmBtn = document.getElementById('mirrorArmBtn');
-  var mirrorLockBtn = document.getElementById('mirrorLockBtn');
-  if (mirrorArmBtn) mirrorArmBtn.addEventListener('click', function () {
-    cfg.engine = 'mirror'; mirrorArmed = true; syncEngineUI(); openMirrorMic();
-    mirrorStatus.textContent = 'Escuchando dígitos... di «okay» para cerrar.';
-  });
-  if (mirrorLockBtn) mirrorLockBtn.addEventListener('click', function () {
-    lockMirrorBuffer();
-    mirrorStatus.textContent = 'Búfer bloqueado: ' + (mirrorBuffer || '(vacío)');
-  });
-
-  syncEngineUI();
-    settingsEl.classList.add('open');
-    vibrate([20]);
-  }
-  function closeSettings() { testingGesture = false; settingsEl.classList.remove('open'); }
-
-  cfgEngine.addEventListener('change', saveCfg);
-  cfgMode.addEventListener('change', saveCfg);
-  cfgFormat.addEventListener('change', saveCfg);
-  cfgCustom.addEventListener('input', saveCfg);
-  cfgOneShot.addEventListener('change', saveCfg);
-  cfgDot.addEventListener('change', saveCfg);
-  cfgStack.addEventListener('change', saveCfg);
-  cfgStebbinsStart.addEventListener('change', saveCfg);
-  cfgEspAlias.addEventListener('change', saveCfg);
-  cfgDecMode.addEventListener('change', saveCfg);
-  cfgAcaanOneShot.addEventListener('change', saveCfg);
-  cfgGestureEnabled.addEventListener('change', saveCfg);
-  cfgTolerance.addEventListener('change', saveCfg);
-
-  document.getElementById('saveCustomStackBtn').addEventListener('click', function () {
-    cfg.customStack = parseCustomStack(cfgCustomStack.value);
-    cfgCustomStack.value = cfg.customStack.join(', ');
-    saveCfg();
-  });
-  document.getElementById('recGestureBtn').addEventListener('click', function () {
-    gestureTakes = [null, null, null];
-    startTakeRecording(0);
-  });
-  ['take0','take1','take2'].forEach(function (id, idx) {
-    document.getElementById(id).addEventListener('click', function () { startTakeRecording(idx); });
-  });
-  document.getElementById('testGestureBtn').addEventListener('click', function () {
-    testingGesture = !testingGesture;
-    gestureStatus.textContent = testingGesture ? 'Modo prueba activo: haz el gesto...' : 'Prueba detenida.';
-  });
-  document.getElementById('resetGestureBtn').addEventListener('click', function () {
-    gestureTakes = [null, null, null];
-    cfg.gestureTemplate = null;
-    if (gestureMeter) gestureMeter.style.width = '0%';
-    saveCfg();
-    updateTakesUI();
-  });
-
-  document.getElementById('closeBtn').addEventListener('click', closeSettings);
-  settingsEl.addEventListener('click', function (e) { if (e.target === settingsEl) closeSettings(); });
-
-  function attachKey(el, onTap, onLong, ms, onLongEnd) {
-    var timer = null, longFired = false;
-    el.addEventListener('pointerdown', function (e) {
-      e.preventDefault();
-      longFired = false;
-      if (onLong) {
-        timer = setTimeout(function () { longFired = true; onLong(); }, ms || 600);
-      }
-    });
-    function end(allowTap) {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (longFired) { longFired = false; if (onLongEnd) onLongEnd(); }
-      else if (allowTap) onTap();
-    }
-    el.addEventListener('pointerup', function () { end(true); });
-    el.addEventListener('pointercancel', function () { end(false); });
-    el.addEventListener('pointerleave', function () { end(false); });
-    el.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-  }
-
-  var keys = document.querySelectorAll('.key');
-  for (var i = 0; i < keys.length; i++) {
-    (function (el) {
-      var d = el.getAttribute('data-d');
-      var op = el.getAttribute('data-op');
-      var act = el.getAttribute('data-act');
-      var tap;
-      if (d !== null) tap = function () { inputDigit(d); };
-      else if (op) tap = function () { pressOp(op); };
-      else if (act === 'dot') tap = inputDot;
-      else if (act === 'neg') tap = negate;
-      else if (act === 'pct') tap = percent;
-      else if (el.id === 'kAC') tap = clearKey;
-      else if (el.id === 'kEq') tap = equals;
-      var long = null, ms = 600, longEnd = null;
-      if (d !== null && trickKeys[d]) { long = trickKeys[d].toggle; ms = trickKeys[d].ms; }
-      if (act === 'pct') {
-        long = function () { if (cfg.engine === 'datetime' && armed && cfg.mode !== 'off') startPeek(); else percent(); };
-        longEnd = endPeek;
-      }
-      if (el.id === 'kAC') { long = function () { settingsEl.classList.contains('open') ? closeSettings() : openSettings(); }; ms = 800; }
-      attachKey(el, tap, long, ms, longEnd);
-    })(keys[i]);
-  }
-
-  // Respaldo táctil superior (ACAAN) + swipe borrar
-  var swipeX = null;
-  exprBar.addEventListener('pointerdown', function (e) {
-    e.stopPropagation();
-    if (cfg.engine === 'acaan') openAcaanMic(true);
-  });
-  display.addEventListener('pointerdown', function (e) {
-    swipeX = e.clientX;
-    var rect = display.getBoundingClientRect();
-    if (cfg.engine === 'acaan' && (e.clientY - rect.top < 72 || e.clientY < rect.top + rect.height * 0.45)) {
-      openAcaanMic(true);
-    }
-  });
-  display.addEventListener('pointerup', function (e) {
-    if (swipeX !== null && Math.abs(e.clientX - swipeX) > 40) backspace();
-    swipeX = null;
-  });
-
-  document.addEventListener('keydown', function (e) {
-    if (settingsEl.classList.contains('open')) {
-      if (e.key === 'Escape') closeSettings();
-      return;
-    }
-    var k = e.key;
-    if (/^[0-9]$/.test(k)) inputDigit(k);
-    else if (k === '.' || k === ',') inputDot();
-    else if (k === '+') pressOp('add');
-    else if (k === '-') pressOp('sub');
-    else if (k === '*') pressOp('mul');
-    else if (k === '/') { e.preventDefault(); pressOp('div'); }
-    else if (k === 'Enter' || k === '=') { e.preventDefault(); equals(); }
-    else if (k === 'Escape') { resetAll(); render(); }
-    else if (k === 'Backspace') backspace();
-    else if (k === '%') percent();
-  });
-
-  window.addEventListener('resize', fitDisplay);
-  document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
-
-  var cfgMirrorFlipArm = document.getElementById('cfgMirrorFlipArm');
   var cfgMirrorFlipReveal = document.getElementById('cfgMirrorFlipReveal');
   var cfgMirrorOneShot = document.getElementById('cfgMirrorOneShot');
   var mirrorStatus = document.getElementById('mirrorStatus');
